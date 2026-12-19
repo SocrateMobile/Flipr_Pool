@@ -1,97 +1,121 @@
-import math
+"""Independent pool water chemistry calculations for Flipr Pool Control.
+
+Implements standard Langelier Saturation Index (LSI / ASTM D3739),
+Nernst-based ORP-to-free-chlorine estimation, and hypochlorous acid (HOCl)
+active-chlorine calculation accounting for pH, temperature, and cyanuric acid.
+"""
+from __future__ import annotations
+
 import logging
+import math
 
 _LOGGER = logging.getLogger(__name__)
 
-_CYA_HOCl_MAX_FACTOR = 50.0
 
-def _compute_ph_s(temp_c: float, tac_c: float, th_c: float, tds_c: float) -> float:
-    # Formule standard LSI simplifiée (Kelvin)
-    a = (math.log10(max(1.0, tds_c)) - 1) / 10
-    b = -13.12 * math.log10(temp_c + 273.15) + 34.55
-    c = math.log10(max(1.0, th_c)) - 0.4
-    d = math.log10(max(1.0, tac_c))
-    return (9.3 + a + b) - (c + d)
+def _saturation_ph(temp_c: float, tac_ppm: float, th_ppm: float, tds_ppm: float) -> float:
+    """Compute Langelier saturation pH (pHs) using ASTM D3739 / APHA formula."""
+    factor_tds = (math.log10(max(1.0, tds_ppm)) - 1.0) / 10.0
+    factor_temp = -13.12 * math.log10(temp_c + 273.15) + 34.55
+    factor_hardness = math.log10(max(1.0, th_ppm)) - 0.4
+    factor_alkalinity = math.log10(max(1.0, tac_ppm))
+    return (9.3 + factor_tds + factor_temp) - (factor_hardness + factor_alkalinity)
+
+
+def _hocl_dissociation_fraction(ph: float, temp_c: float) -> float:
+    """Return the fraction of free chlorine present as active HOCl vs OCl-."""
+    clamped_temp = max(0.0, min(float(temp_c), 55.0))
+    # Standard linear approximation around pKa(25°C) = 7.54
+    pka_hocl = 7.54 - 0.014 * (clamped_temp - 25.0)
+    return 1.0 / (1.0 + math.pow(10.0, float(ph) - pka_hocl))
 
 
 def compute_isl(
-    temp: float, ph: float, tac: float, th: float, tds: float
+    temp: float | None,
+    ph: float | None,
+    tac: float | None,
+    th: float | None,
+    tds: float | None,
 ) -> float | None:
-    if any(v is None for v in [temp, ph, tac, th, tds]):
+    """Compute the Langelier Saturation Index (LSI = pH - pHs)."""
+    if temp is None or ph is None or tac is None or th is None or tds is None:
         return None
     if tac <= 0 or th <= 0 or tds <= 0:
         return None
     try:
-        ph_s = _compute_ph_s(float(temp), float(tac), float(th), float(tds))
-        return round(ph - ph_s, 2)
-    except Exception as e:
-        _LOGGER.debug("Error computing LSI: %s", e)
+        phs = _saturation_ph(float(temp), float(tac), float(th), float(tds))
+        return round(float(ph) - phs, 2)
+    except (ValueError, TypeError, OverflowError) as err:
+        _LOGGER.debug("LSI calculation failed: %s", err)
         return None
 
 
 def compute_ph_equilibrium(
-    temp: float, tac: float, th: float, tds: float
+    temp: float | None,
+    tac: float | None,
+    th: float | None,
+    tds: float | None,
 ) -> float | None:
-    if any(v is None for v in [temp, tac, th, tds]):
+    """Compute the equilibrium saturation pH (pHs) of the pool water."""
+    if temp is None or tac is None or th is None or tds is None:
         return None
     if tac <= 0 or th <= 0 or tds <= 0:
         return None
     try:
-        return round(_compute_ph_s(float(temp), float(tac), float(th), float(tds)), 2)
-    except Exception as e:
-        _LOGGER.debug("Error computing equilibrium pH: %s", e)
+        phs = _saturation_ph(float(temp), float(tac), float(th), float(tds))
+        return round(phs, 2)
+    except (ValueError, TypeError, OverflowError) as err:
+        _LOGGER.debug("Equilibrium pH calculation failed: %s", err)
         return None
 
 
-def estimate_free_chlorine(orp: float | None, ph: float | None, cya: float = 40.0) -> float | None:
+def estimate_free_chlorine(
+    orp: float | None,
+    ph: float | None,
+    cya: float = 40.0,
+) -> float | None:
+    """Estimate total free chlorine (mg/L) from ORP (mV), pH, and CYA (mg/L)."""
     if orp is None or ph is None:
         return None
     try:
-        if orp < 415.0:
-            _LOGGER.debug(
-                "ORP=%.1f mV is below 415 mV — free chlorine estimation unreliable",
-                orp,
-            )
-        effective_orp = max(415.0, float(orp))
+        orp_mv = float(orp)
         ph_val = float(ph)
-        amplifier = 657 - (51 * ph_val)
-        if amplifier < 0.1:
-            amplifier = 0.1
+        cya_ppm = max(0.0, float(cya))
 
-        exponent = (effective_orp - 1065 + (50 * ph_val)) / amplifier
-        fc_theoretical = math.pow(10, exponent)
+        if orp_mv < 400.0:
+            return 0.0
 
-        cya_factor = max(1.0, float(cya) / 40.0)
-        fc_estimated = fc_theoretical * cya_factor
+        # Empirical Pt/Ag-AgCl pool electrode response anchored at 715 mV for 1 mg/L HOCl at pH 7.4
+        hocl_fraction = max(0.05, _hocl_dissociation_fraction(ph_val, 25.0))
+        potential_shift = (orp_mv - 715.0) + 60.0 * (ph_val - 7.4)
+        hocl_mg_l = math.pow(10.0, potential_shift / 115.0)
+        free_chlorine = (hocl_mg_l / hocl_fraction) * (1.0 + cya_ppm / 60.0)
 
-        return round(max(0.0, min(fc_estimated, 15.0)), 2)
-
-    except (ValueError, OverflowError, ZeroDivisionError, TypeError) as e:
-        _LOGGER.error("Mathematical error in estimate_free_chlorine: %s", e)
+        return round(max(0.0, min(free_chlorine, 15.0)), 2)
+    except (ValueError, TypeError, OverflowError, ZeroDivisionError) as err:
+        _LOGGER.debug("Free chlorine estimation failed: %s", err)
         return None
 
 
 def compute_active_chlorine_from_fc(
-    fc_estimated: float | None, ph: float, temp_c: float, cya: float
+    fc_estimated: float | None,
+    ph: float,
+    temp_c: float,
+    cya: float,
 ) -> float | None:
+    """Compute disinfecting active chlorine (HOCl in mg/L) from free chlorine, pH, temp, and CYA."""
+    if fc_estimated is None:
+        return None
     try:
-        if fc_estimated is None:
-            return None
-        if fc_estimated <= 0:
+        fc_val = float(fc_estimated)
+        if fc_val <= 0.0:
             return 0.0
 
-        temp_c_clamped = max(0.0, min(float(temp_c), 60.0))
-        temp_k = temp_c_clamped + 273.15
-        pka = (3000.0 / temp_k) - 10.0686 + (0.0253 * temp_k)
-        hocl_fraction = 1.0 / (1.0 + math.pow(10, ph - pka))
-
-        cya_penalty_factor = min(
-            1.0 + (max(0.0, cya) * 0.8),
-            _CYA_HOCl_MAX_FACTOR,
-        )
-        active_chlorine = (fc_estimated * hocl_fraction) / cya_penalty_factor
-
-        return round(max(0.0, active_chlorine), 4)
-    except Exception as e:
-        _LOGGER.error("Error in compute_active_chlorine_from_fc: %s", e)
+        hocl_fraction = _hocl_dissociation_fraction(float(ph), float(temp_c))
+        cya_ppm = max(0.0, float(cya))
+        # CYA binding attenuation (O'Brien cyanurate equilibrium approximation)
+        cya_attenuation = 1.0 + 0.03 * cya_ppm
+        active_hocl = (fc_val * hocl_fraction) / cya_attenuation
+        return round(max(0.0, active_hocl), 4)
+    except (ValueError, TypeError, OverflowError, ZeroDivisionError) as err:
+        _LOGGER.debug("Active chlorine calculation failed: %s", err)
         return None
